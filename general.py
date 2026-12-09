@@ -39,6 +39,20 @@ class General(commands.Cog):
             inline=False
         )
         
+        # Category 3: Teams
+        embed.add_field(
+            name="🛡️ Teams",
+            value=(
+                f"`{p}team create <name>` / `{p}team join <name>` / `{p}team leave` - Manage your team (max 4).\n"
+                f"`{p}team [name]` - Show a team's rating, record and members.\n"
+                f"`{p}teams` - Team leaderboard.\n"
+                f"`{p}teamduel <team> [rating] [problems] [minutes]` - Challenge a team (defaults: 1200, 3, 45). "
+                f"Problems are rated rating, rating+100, ...; most solved wins, ties go to lower total time.\n"
+                f"`{p}status` - Live scoreboard of the duel in this channel."
+            ),
+            inline=False
+        )
+
         embed.set_footer(text="May the fastest coder win!")
         
         # Send it to the chat

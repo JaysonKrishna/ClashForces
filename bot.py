@@ -36,7 +36,7 @@ async def on_command_error(ctx, error):
 
 
 async def load_extensions():
-    for extension in ['cflink', 'duel', 'general']:
+    for extension in ['cflink', 'teams', 'duel', 'general']:
         try:
             await bot.load_extension(extension)
             print(f"Loaded extension: {extension}.py")
