@@ -1,198 +1,241 @@
-import discord
-from discord.ext import commands, tasks
 import asyncio
 import random
 import time
+
+import discord
+from discord.ext import commands, tasks
+
 import cfapi
 from database import get_cf_handle
+
+CHALLENGE_TIMEOUT = 120  # seconds the opponent has to !accept
+END_TIMEOUT = 60         # seconds the other player has to confirm !end
+REFEREE_INTERVAL = 15    # seconds between verdict checks
+RECENT_SUBMISSIONS = 10  # submissions per player inspected on each check
+MIN_RATING, MAX_RATING = 800, 3500
+
+
+def problem_key(problem):
+    return (problem.get("contestId"), problem.get("index"))
+
 
 class Duel(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        # Memory dictionary to track who is dueling in which channel
+        # channel_id -> pending challenge waiting for !accept
+        self.pending = {}
+        # channel_id -> duel being set up ("starting") or played ("live")
         self.active_duels = {}
-        # Start the referee loop as soon as the module loads
         self.duel_referee.start()
 
     def cog_unload(self):
-        # Stop the referee if the module is unloaded
         self.duel_referee.cancel()
 
+    # ------------------------------------------
+    # Helpers
+    # ------------------------------------------
+    def channel_busy(self, channel_id):
+        return channel_id in self.pending or channel_id in self.active_duels
+
+    def user_busy(self, user_id):
+        for c in self.pending.values():
+            if user_id in (c["p1_id"], c["p2_id"]):
+                return True
+        for d in self.active_duels.values():
+            if user_id in (d["p1_id"], d["p2_id"]):
+                return True
+        return False
+
+    async def expire_challenge(self, channel, challenge):
+        await asyncio.sleep(CHALLENGE_TIMEOUT)
+        if self.pending.get(channel.id) is challenge:
+            del self.pending[channel.id]
+            await channel.send(
+                f"⌛ <@{challenge['p2_id']}> didn't respond within 2 minutes. The duel has been cancelled."
+            )
+
+    async def pick_problem(self, rating, handles):
+        """Random problem at `rating` that none of the players has already solved."""
+        problems = [
+            p for p in await cfapi.fetch_problemset()
+            if p.get("rating") == rating and "contestId" in p and "*special" not in p.get("tags", [])
+        ]
+        solved_keys, solved_names = set(), set()
+        for handle in handles:
+            for sub in await cfapi.fetch_submissions(handle):
+                if sub.get("verdict") == "OK":
+                    solved_keys.add(problem_key(sub["problem"]))
+                    solved_names.add(sub["problem"]["name"])
+        fresh = [p for p in problems if problem_key(p) not in solved_keys and p["name"] not in solved_names]
+        return random.choice(fresh) if fresh else None
+
+    # ------------------------------------------
+    # Commands
+    # ------------------------------------------
     @commands.command(name="duel")
     async def initiate_duel(self, ctx, opponent: discord.Member, rating: int = 1200):
         """Challenge another user to a Codeforces duel at a specific rating."""
-        
-        # 1. Check if a duel is already happening here
-        if ctx.channel.id in self.active_duels:
-            return await ctx.send("❌ There is already an active duel in this channel! Wait for it to finish.")
-
-        # 2. Database Checks
-        challenger_handle = get_cf_handle(ctx.author.id)
-        opponent_handle = get_cf_handle(opponent.id)
-
-        if not challenger_handle:
-            return await ctx.send("❌ You need to link your Codeforces account first! Use `!link <handle>`")
-        if not opponent_handle:
-            return await ctx.send(f"❌ {opponent.mention} hasn't linked their Codeforces account yet!")
+        p = ctx.clean_prefix
         if ctx.author == opponent:
             return await ctx.send("❌ You cannot duel yourself!")
+        if opponent.bot:
+            return await ctx.send("❌ You cannot duel a bot!")
+        if rating % 100 or not MIN_RATING <= rating <= MAX_RATING:
+            return await ctx.send(f"❌ Rating must be a multiple of 100 between {MIN_RATING} and {MAX_RATING}.")
+        if self.channel_busy(ctx.channel.id):
+            return await ctx.send("❌ There is already a duel or pending challenge in this channel! Wait for it to finish.")
+        if self.user_busy(ctx.author.id):
+            return await ctx.send("❌ You are already in a duel or have a pending challenge.")
+        if self.user_busy(opponent.id):
+            return await ctx.send(f"❌ {opponent.mention} is already in a duel or has a pending challenge.")
 
-        # 3. The Challenge
+        challenger_handle = get_cf_handle(ctx.author.id)
+        opponent_handle = get_cf_handle(opponent.id)
+        if not challenger_handle:
+            return await ctx.send(f"❌ You need to link your Codeforces account first! Use `{p}link <handle>`")
+        if not opponent_handle:
+            return await ctx.send(f"❌ {opponent.mention} hasn't linked their Codeforces account yet!")
+
+        challenge = {
+            "p1_id": ctx.author.id,
+            "p1_handle": challenger_handle,
+            "p2_id": opponent.id,
+            "p2_handle": opponent_handle,
+            "rating": rating,
+        }
+        self.pending[ctx.channel.id] = challenge
         await ctx.send(
             f"⚔️ {opponent.mention}, you have been challenged to a **{rating}-rated** duel by {ctx.author.mention}!\n"
-            f"Type `!accept` in this channel within **2 minutes** to begin."
+            f"Type `{p}accept` in this channel within **2 minutes** to begin, or `{p}decline` to refuse."
         )
+        challenge["timer"] = asyncio.create_task(self.expire_challenge(ctx.channel, challenge))
 
-        def check(message):
-            return message.author == opponent and message.channel == ctx.channel and message.content.lower() == "!accept"
+    @commands.command(name="accept")
+    async def accept_duel(self, ctx):
+        """Accept the duel challenge waiting for you in this channel."""
+        challenge = self.pending.get(ctx.channel.id)
+        if not challenge or challenge["p2_id"] != ctx.author.id:
+            return await ctx.send("❌ There is no challenge waiting for you in this channel.")
 
-        # 4. Wait for the handshake
+        # Move the challenge to active right away so the channel stays reserved while we fetch.
+        del self.pending[ctx.channel.id]
+        duel = dict(challenge, status="starting")
+        self.active_duels[ctx.channel.id] = duel
+        rating = duel["rating"]
+
+        msg = await ctx.send(f"✅ Duel accepted! Fetching a {rating}-rated problem neither of you has solved...")
         try:
-            await self.bot.wait_for('message', check=check, timeout=120.0)
-        except asyncio.TimeoutError:
-            return await ctx.send(f"⌛ {opponent.mention} didn't respond within 2 minutes. The duel has been cancelled.")
+            problem = await self.pick_problem(rating, [duel["p1_handle"], duel["p2_handle"]])
+        except cfapi.CFAPIError as e:
+            self.active_duels.pop(ctx.channel.id, None)
+            return await msg.edit(content=f"❌ Failed to fetch a problem from Codeforces: {e}")
 
-        # 5. Fetching the Problem
-        msg = await ctx.send(f"✅ Duel accepted! Fetching a {rating}-rated problem from Codeforces...")
+        if self.active_duels.get(ctx.channel.id) is not duel:
+            return  # cancelled while we were fetching
+        if not problem:
+            del self.active_duels[ctx.channel.id]
+            return await msg.edit(content=f"❌ Could not find an unsolved problem with a rating of {rating}.")
 
-        url = "https://codeforces.com/api/problemset.problems"
-        async with self.bot.session.get(url) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data["status"] == "OK":
-                    problems = [p for p in data["result"]["problems"] if p.get("rating") == rating]
-                    
-                    if not problems:
-                        return await msg.edit(content=f"❌ Could not find any problems with a rating of {rating}.")
+        problem_link = f"https://codeforces.com/contest/{problem['contestId']}/problem/{problem['index']}"
+        embed = discord.Embed(
+            title="⚔️ MATCH STARTED ⚔️",
+            description=f"**[{problem['name']}]({problem_link})**\nRating: {rating}",
+            color=discord.Color.red(),
+        )
+        embed.add_field(name="Challenger", value=f"<@{duel['p1_id']}>\n(`{duel['p1_handle']}`)", inline=True)
+        embed.add_field(name="Opponent", value=f"<@{duel['p2_id']}>\n(`{duel['p2_handle']}`)", inline=True)
+        embed.set_footer(text="The referee is watching. First to get an 'Accepted' verdict wins!")
 
-                    problem = random.choice(problems)
-                    contest_id = problem["contestId"]
-                    index = problem["index"]
-                    name = problem["name"]
-                    
-                    problem_link = f"https://codeforces.com/contest/{contest_id}/problem/{index}"
+        duel.update(
+            status="live",
+            target_key=problem_key(problem),
+            target_problem=problem["name"],
+            start_time=int(time.time()),
+        )
+        await msg.edit(content=None, embed=embed)
 
-                    embed = discord.Embed(
-                        title="⚔️ MATCH STARTED ⚔️",
-                        description=f"**[{name}]({problem_link})**\nRating: {rating}",
-                        color=discord.Color.red()
-                    )
-                    embed.add_field(name="Challenger", value=f"{ctx.author.name}\n(`{challenger_handle}`)", inline=True)
-                    embed.add_field(name="Opponent", value=f"{opponent.name}\n(`{opponent_handle}`)", inline=True)
-                    embed.set_footer(text="The referee is watching. First to get an 'Accepted' verdict wins!")
-
-                    await msg.edit(content=None, embed=embed)
-                    
-                    # 6. REGISTER THE DUEL FOR THE REFEREE LOOP
-                    self.active_duels[ctx.channel.id] = {
-                        "p1_id": ctx.author.id,
-                        "p1_handle": challenger_handle,
-                        "p2_id": opponent.id,
-                        "p2_handle": opponent_handle,
-                        "target_problem": name,
-                        "start_time": int(time.time())
-                    }
-            else:
-                await msg.edit(content="❌ Failed to connect to the Codeforces API.")
-
-
+    @commands.command(name="decline")
+    async def decline_duel(self, ctx):
+        """Decline a challenge sent to you, or withdraw one you sent."""
+        challenge = self.pending.get(ctx.channel.id)
+        if not challenge or ctx.author.id not in (challenge["p1_id"], challenge["p2_id"]):
+            return await ctx.send("❌ There is no pending challenge involving you in this channel.")
+        del self.pending[ctx.channel.id]
+        await ctx.send("🚫 The challenge has been cancelled.")
 
     @commands.command(name="end")
     async def mutually_end_duel(self, ctx):
-        """Propose to mutually cancel an ongoing duel."""
-        
-        # 1. Check if a duel is even happening here
-        if ctx.channel.id not in self.active_duels:
+        """Propose (or confirm) a mutual cancellation of an ongoing duel."""
+        duel = self.active_duels.get(ctx.channel.id)
+        if not duel or duel["status"] != "live":
             return await ctx.send("❌ There is no active duel in this channel to end.")
-
-        duel = self.active_duels[ctx.channel.id]
-        
-        # 2. Make sure the person typing !end is actually playing
-        if ctx.author.id not in [duel["p1_id"], duel["p2_id"]]:
+        if ctx.author.id not in (duel["p1_id"], duel["p2_id"]):
             return await ctx.send("❌ You are not participating in the current duel.")
 
-        # 3. Figure out who the opponent is
-        if ctx.author.id == duel["p1_id"]:
-            opponent_id = duel["p2_id"]
-        else:
-            opponent_id = duel["p1_id"]
+        opponent_id = duel["p2_id"] if ctx.author.id == duel["p1_id"] else duel["p1_id"]
+        request = duel.get("end_request")
+        now = time.monotonic()
 
-        # 4. Ask for confirmation
+        if request and request[0] == opponent_id and now - request[1] <= END_TIMEOUT:
+            del self.active_duels[ctx.channel.id]
+            return await ctx.send("🛑 **Duel Mutually Cancelled.** The referee has stopped watching.")
+        if request and request[0] == ctx.author.id and now - request[1] <= END_TIMEOUT:
+            return await ctx.send(f"⏳ You already proposed ending the duel. Waiting for <@{opponent_id}>.")
+
+        duel["end_request"] = (ctx.author.id, now)
         await ctx.send(
             f"⚠️ <@{opponent_id}>, {ctx.author.mention} wants to mutually end the match early.\n"
-            f"Type `!end` within **60 seconds** to agree and cancel the duel."
+            f"Type `{ctx.clean_prefix}end` within **{END_TIMEOUT} seconds** to agree and cancel the duel."
         )
-
-        # 5. Wait for the opponent to type !end
-        def check(message):
-            return message.author.id == opponent_id and message.channel == ctx.channel and message.content.lower() == "!end"
-
-        try:
-            await self.bot.wait_for('message', check=check, timeout=60.0)
-        except asyncio.TimeoutError:
-            return await ctx.send(f"⌛ <@{opponent_id}> didn't respond in time. The duel continues!")
-
-        # 6. Safety Check & Cancellation
-        # We check if it's still in the dictionary just in case someone solved it 
-        # while the bot was waiting for the !end confirmation!
-        if ctx.channel.id in self.active_duels:
-            del self.active_duels[ctx.channel.id]
-            await ctx.send("🛑 **Duel Mutually Cancelled.** The referee has stopped watching.")
 
     # ==========================================
     # THE LIVE REFEREE ENGINE
     # ==========================================
-    @tasks.loop(seconds=10.0)
+    def first_accepted(self, submissions, duel):
+        """Earliest accepted submission on the duel problem made after the duel started."""
+        hits = [
+            s for s in submissions
+            if s.get("verdict") == "OK"
+            and s["creationTimeSeconds"] >= duel["start_time"]
+            and (problem_key(s["problem"]) == duel["target_key"] or s["problem"]["name"] == duel["target_problem"])
+        ]
+        return min(hits, key=lambda s: (s["creationTimeSeconds"], s["id"])) if hits else None
+
+    @tasks.loop(seconds=REFEREE_INTERVAL)
     async def duel_referee(self):
-        """Checks Codeforces every 10 seconds to see if anyone solved their duel problem."""
-        
-        # We iterate over a copy of the dictionary so we can delete finished matches safely
+        """Polls Codeforces every 15 seconds to see if anyone solved their duel problem."""
         for channel_id, duel in list(self.active_duels.items()):
-            channel = self.bot.get_channel(channel_id)
-            if not channel:
+            if duel["status"] != "live":
                 continue
-
             try:
-                # --- Check Challenger (Player 1) ---
-                p1_subs = await cfapi.fetch_recent_submissions(duel["p1_handle"], count=1)
-                if p1_subs:
-                    latest_p1 = p1_subs[0]
-                    
-                    # Ensure they solved the right problem, got an OK, AND submitted it AFTER the duel started
-                    if (latest_p1["problem"]["name"] == duel["target_problem"] and 
-                        latest_p1.get("verdict") == "OK" and 
-                        latest_p1["creationTimeSeconds"] >= duel["start_time"]):
-                        
-                        # Calculate the exact time taken
-                        time_taken = latest_p1["creationTimeSeconds"] - duel["start_time"]
-                        minutes, seconds = divmod(time_taken, 60)
-                        time_string = f"{minutes}m {seconds}s"
-                        
-                        await channel.send(f"🏆 🏁 **DUEL OVER!** 🏁 🏆\n<@{duel['p1_id']}> (`{duel['p1_handle']}`) solved **{duel['target_problem']}** first!\n⏱️ **Time taken:** {time_string}")
-                        del self.active_duels[channel_id]
-                        continue
+                winners = []
+                for n in (1, 2):
+                    subs = await cfapi.fetch_submissions(duel[f"p{n}_handle"], count=RECENT_SUBMISSIONS)
+                    sub = self.first_accepted(subs, duel)
+                    if sub:
+                        winners.append((sub["creationTimeSeconds"], sub["id"], n))
 
-                await asyncio.sleep(1.5)
+                # The duel may have been ended with !end while we were waiting on the API.
+                if not winners or self.active_duels.get(channel_id) is not duel:
+                    continue
 
-                # --- Check Opponent (Player 2) ---
-                p2_subs = await cfapi.fetch_recent_submissions(duel["p2_handle"], count=1)
-                if p2_subs:
-                    latest_p2 = p2_subs[0]
-                    
-                    if (latest_p2["problem"]["name"] == duel["target_problem"] and 
-                        latest_p2.get("verdict") == "OK" and 
-                        latest_p2["creationTimeSeconds"] >= duel["start_time"]):
-                        
-                        time_taken = latest_p2["creationTimeSeconds"] - duel["start_time"]
-                        minutes, seconds = divmod(time_taken, 60)
-                        time_string = f"{minutes}m {seconds}s"
-                        
-                        await channel.send(f"🏆 🏁 **DUEL OVER!** 🏁 🏆\n<@{duel['p2_id']}> (`{duel['p2_handle']}`) solved **{duel['target_problem']}** first!\n⏱️ **Time taken:** {time_string}")
-                        del self.active_duels[channel_id]
-                        continue
+                # If both solved since the last check, the earlier submission wins.
+                solved_at, _, n = min(winners)
+                del self.active_duels[channel_id]
 
+                minutes, seconds = divmod(solved_at - duel["start_time"], 60)
+                channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                await channel.send(
+                    f"🏆 🏁 **DUEL OVER!** 🏁 🏆\n<@{duel[f'p{n}_id']}> (`{duel[f'p{n}_handle']}`) "
+                    f"solved **{duel['target_problem']}** first!\n⏱️ **Time taken:** {minutes}m {seconds}s"
+                )
             except Exception as e:
                 print(f"Error checking duel in channel {channel_id}: {e}")
+
+    @duel_referee.before_loop
+    async def before_referee(self):
+        await self.bot.wait_until_ready()
+
 
 async def setup(bot):
     await bot.add_cog(Duel(bot))

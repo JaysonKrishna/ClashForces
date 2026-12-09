@@ -8,6 +8,7 @@ class General(commands.Cog):
     @commands.command(name="commands", aliases=["cmds"])
     async def show_commands(self, ctx):
         """Displays a clean list of all available bot commands."""
+        p = ctx.clean_prefix
         
         # Create a visually appealing embed
         embed = discord.Embed(
@@ -20,8 +21,8 @@ class General(commands.Cog):
         embed.add_field(
             name="👤 Profile & Accounts",
             value=(
-                "`!link <handle>` - Link your Discord to your Codeforces account.\n"
-                "`!profile [@user]` - See the linked Codeforces handle for yourself or a friend."
+                f"`{p}link <handle>` - Link your Discord to your Codeforces account.\n"
+                f"`{p}profile [@user]` - See the linked Codeforces handle for yourself or a friend."
             ),
             inline=False
         )
@@ -30,9 +31,10 @@ class General(commands.Cog):
         embed.add_field(
             name="⚔️ Matchmaking (1v1)",
             value=(
-                "`!duel <@user> [rating]` - Challenge someone to a race (default is 1200).\n"
-                "`!accept` - Type this within 2 minutes to accept an incoming challenge.\n"
-                "`!end` - Propose a mutual cancellation of an ongoing duel."
+                f"`{p}duel <@user> [rating]` - Challenge someone to a race (default is 1200).\n"
+                f"`{p}accept` - Type this within 2 minutes to accept an incoming challenge.\n"
+                f"`{p}decline` - Refuse a challenge, or withdraw one you sent.\n"
+                f"`{p}end` - Propose (or confirm) a mutual cancellation of an ongoing duel."
             ),
             inline=False
         )

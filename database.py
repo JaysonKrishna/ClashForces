@@ -47,3 +47,12 @@ def get_cf_handle(discord_id):
     row = cursor.fetchone()
     conn.close()
     return row[0] if row else None
+
+def get_discord_id(cf_handle):
+    """Returns the Discord ID already linked to a Codeforces handle, if any."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute('SELECT discord_id FROM users WHERE cf_handle = ?', (cf_handle.lower(),))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else None
